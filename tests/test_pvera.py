@@ -15,6 +15,7 @@
 # This test file is based on the VeRA test file, since both methods are very close.
 
 import os
+from copy import deepcopy
 
 import pytest
 import torch
@@ -90,6 +91,51 @@ class TestPVeRA:
         mlp_same_prng.set_adapter("other")
         output_other = mlp_same_prng(input)
         assert not torch.allclose(output_default, output_other, atol=1e-3, rtol=1e-3)
+
+    @pytest.mark.parametrize("rank", [8, 4])
+    @pytest.mark.parametrize("merge", [False, True])
+    def test_multiple_adapters_different_ranks(self, mlp, rank, merge):
+        # Regression test for #4109.
+        config_kwargs = {
+            "target_modules": ["lin1"],
+            "init_weights": False,
+            "sample_at_inference": not merge,
+            "generator_seed": 0,
+        }
+        reference = get_peft_model(deepcopy(mlp), PveraConfig(r=rank, **config_kwargs)).eval()
+        model = get_peft_model(mlp, PveraConfig(r=8, **config_kwargs), adapter_name="high")
+        model.add_adapter("low", PveraConfig(r=4, **config_kwargs))
+        adapter = "high" if rank == 8 else "low"
+        model.set_adapter(adapter)
+        model.eval()
+
+        layer = model.base_model.model.lin1
+        reference_layer = reference.base_model.model.lin1
+        # Match the standalone adapter's mean and log-variance projections to the shared ones.
+        shared_mu, shared_logvar = layer.pvera_A["high"].chunk(2)
+        ref_mu, ref_logvar = reference_layer.pvera_A["default"].chunk(2)
+        with torch.no_grad():
+            ref_mu.copy_(shared_mu[:rank])
+            ref_logvar.copy_(shared_logvar[:rank])
+            reference_layer.pvera_B["default"].copy_(layer.pvera_B["high"][:, :rank])
+            reference_layer.pvera_lambda_d["default"].copy_(layer.pvera_lambda_d[adapter])
+            reference_layer.pvera_lambda_b["default"].copy_(layer.pvera_lambda_b[adapter])
+            inputs = torch.randn(5, 10)
+            if merge:
+                merged = deepcopy(model).merge_and_unload()
+                merged_output = merged(inputs)
+                torch.testing.assert_close(merged_output, model(inputs))
+                torch.testing.assert_close(merged_output, reference(inputs))
+            else:
+                torch.testing.assert_close(model(inputs), reference(inputs))
+
+    def test_adding_higher_rank_adapter_raises(self, mlp):
+        # Regression test for #4109.
+        model = get_peft_model(mlp, PveraConfig(target_modules=["lin1"], r=4))
+        with pytest.raises(
+            ValueError, match=r"pvera_A has a size of 8 but 16 .*higher rank.*loading the adapters in reverse order"
+        ):
+            model.add_adapter("high", PveraConfig(target_modules=["lin1"], r=8))
 
     def test_multiple_adapters_different_prng_raises(self):
         # we cannot have multiple adapters with different prng keys

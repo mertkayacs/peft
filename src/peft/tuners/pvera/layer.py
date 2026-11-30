@@ -133,11 +133,11 @@ class PveraLayer(BaseTunerLayer):
             # check r
             error_tmpl = (
                 "{} has a size of {} but {} or greater is required; this probably happened because an additional PVeRA "
-                "adapter with a lower rank was added after the first one; loading the adapters "
+                "adapter with a higher rank was added after the first one; loading the adapters "
                 "in reverse order may solve this."
             )
-            if pvera_A_param.shape[0] < self.r[adapter_name]:
-                raise ValueError(error_tmpl.format("pvera_A", pvera_A_param.shape[0], self.r[adapter_name]))
+            if pvera_A_param.shape[0] < 2 * r:
+                raise ValueError(error_tmpl.format("pvera_A", pvera_A_param.shape[0], 2 * r))
             if pvera_B_param.shape[1] < self.r[adapter_name]:
                 raise ValueError(error_tmpl.format("pvera_B", pvera_B_param.shape[1], self.r[adapter_name]))
 
@@ -268,14 +268,12 @@ class Linear(nn.Linear, PveraLayer):
             lambda_d = lambda_d.float()
             lambda_b = lambda_b.float()
 
-        sliced_A = pvera_A[:, : self.in_features].to(lambda_d.device)
-        sliced_B = pvera_B[: self.out_features, :].to(lambda_d.device)
+        rank = self.r[adapter]
+        # Merging uses the mean projection and its corresponding lambda weights.
+        sliced_A = pvera_A[:rank, : self.in_features].to(lambda_d.device)
+        sliced_B = pvera_B[: self.out_features, :rank].to(lambda_d.device)
         lambda_b = lambda_b.unsqueeze(-1)
-        lambda_d = lambda_d.unsqueeze(-1)
-
-        # In PVeRA, the first half of the lambda_d and sliced_A vector corresponds to the mean (mu) and the second half to the log-variance (logvar). When merging, we can only do mean sampling, and therefore only need the first half
-        lambda_d = lambda_d[: lambda_d.size(0) // 2, :]
-        sliced_A = sliced_A[: sliced_A.size(0) // 2, :]
+        lambda_d = lambda_d[:rank].unsqueeze(-1)
 
         output_tensor = transpose((lambda_b * sliced_B) @ (lambda_d * sliced_A), self.fan_in_fan_out)
 
@@ -308,8 +306,14 @@ class Linear(nn.Linear, PveraLayer):
                 # As adapted layers may have different shapes and PVeRA contains a single shared pair of A and B matrices,
                 # we initialize these matrices with the largest required size for each dimension.
                 # During the forward pass, required submatrices are sliced out from the shared pvera_A and pvera_B.
-                sliced_A = pvera_A[:, : self.in_features].to(x.device)
-                sliced_B = pvera_B[: self.out_features, :].to(x.device)
+                rank = self.r[active_adapter]
+                sliced_A = pvera_A[:, : self.in_features]
+                shared_rank = sliced_A.shape[0] // 2
+                if rank != shared_rank:
+                    # The mean and log-variance projections occupy separate halves.
+                    sliced_A = torch.cat((sliced_A[:rank], sliced_A[shared_rank : shared_rank + rank]))
+                sliced_A = sliced_A.to(x.device)
+                sliced_B = pvera_B[: self.out_features, :rank].to(x.device)
 
                 dropout = self.pvera_dropout[active_adapter]
                 x = x.to(lambda_d.dtype)

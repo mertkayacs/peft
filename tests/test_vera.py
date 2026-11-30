@@ -15,6 +15,7 @@
 # This test file is for tests specific to VeRA, since VeRA has some specific challenges due to the shared weights.
 
 import os
+from copy import deepcopy
 
 import pytest
 import torch
@@ -90,6 +91,36 @@ class TestVera:
         mlp_same_prng.set_adapter("other")
         output_other = mlp_same_prng(input)
         assert not torch.allclose(output_default, output_other, atol=1e-3, rtol=1e-3)
+
+    @pytest.mark.parametrize("rank", [8, 4])
+    @pytest.mark.parametrize("merge", [False, True])
+    def test_multiple_adapters_different_ranks(self, mlp, rank, merge):
+        # Regression test for #4109.
+        config_kwargs = {"target_modules": ["lin1"], "init_weights": False}
+        reference = get_peft_model(deepcopy(mlp), VeraConfig(r=rank, **config_kwargs))
+        model = get_peft_model(mlp, VeraConfig(r=8, **config_kwargs), adapter_name="high")
+        model.add_adapter("low", VeraConfig(r=4, **config_kwargs))
+        adapter = "high" if rank == 8 else "low"
+        model.set_adapter(adapter)
+
+        layer = model.base_model.model.lin1
+        reference_layer = reference.base_model.model.lin1
+        # Use the same projections in the standalone adapter so the outputs are comparable.
+        with torch.no_grad():
+            reference_layer.vera_A["default"].copy_(layer.vera_A["high"][:rank])
+            reference_layer.vera_B["default"].copy_(layer.vera_B["high"][:, :rank])
+            reference_layer.vera_lambda_d["default"].copy_(layer.vera_lambda_d[adapter])
+            reference_layer.vera_lambda_b["default"].copy_(layer.vera_lambda_b[adapter])
+            inputs = torch.randn(5, 10)
+            if merge:
+                model = model.merge_and_unload()
+            torch.testing.assert_close(model(inputs), reference(inputs))
+
+    def test_adding_higher_rank_adapter_raises(self, mlp):
+        # Regression test for #4109.
+        model = get_peft_model(mlp, VeraConfig(target_modules=["lin1"], r=4))
+        with pytest.raises(ValueError, match=r"higher rank.*loading the adapters in reverse order"):
+            model.add_adapter("high", VeraConfig(target_modules=["lin1"], r=8))
 
     def test_multiple_adapters_different_prng_raises(self):
         # we cannot have multiple adapters with different prng keys

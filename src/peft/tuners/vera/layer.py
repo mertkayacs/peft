@@ -115,7 +115,7 @@ class VeraLayer(BaseTunerLayer):
             # check r
             error_tmpl = (
                 "{} has a size of {} but {} or greater is required; this probably happened because an additional VeRA "
-                "adapter with a lower rank was added after the first one; loading the adapters "
+                "adapter with a higher rank was added after the first one; loading the adapters "
                 "in reverse order may solve this."
             )
             if vera_A_param.shape[0] < self.r[adapter_name]:
@@ -239,8 +239,9 @@ class Linear(nn.Module, VeraLayer):
             lambda_d = lambda_d.float()
             lambda_b = lambda_b.float()
 
-        sliced_A = vera_A[:, : self.in_features].to(lambda_d.device)
-        sliced_B = vera_B[: self.out_features, :].to(lambda_d.device)
+        rank = self.r[adapter]
+        sliced_A = vera_A[:rank, : self.in_features].to(lambda_d.device)
+        sliced_B = vera_B[: self.out_features, :rank].to(lambda_d.device)
         lambda_b = lambda_b.unsqueeze(-1)
         lambda_d = lambda_d.unsqueeze(-1)
         output_tensor = transpose((lambda_b * sliced_B) @ (lambda_d * sliced_A), self.fan_in_fan_out)
@@ -277,8 +278,9 @@ class Linear(nn.Module, VeraLayer):
                 # As adapted layers may have different shapes and VeRA contains a single shared pair of A and B matrices,
                 # we initialize these matrices with the largest required size for each dimension.
                 # During the forward pass, required submatrices are sliced out from the shared vera_A and vera_B.
-                sliced_A = vera_A[:, : self.in_features].to(x.device)
-                sliced_B = vera_B[: self.out_features, :].to(x.device)
+                rank = self.r[active_adapter]
+                sliced_A = vera_A[:rank, : self.in_features].to(x.device)
+                sliced_B = vera_B[: self.out_features, :rank].to(x.device)
 
                 dropout = self.vera_dropout[active_adapter]
                 x = self._cast_input_dtype(x, lambda_d.dtype)
