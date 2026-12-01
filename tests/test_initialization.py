@@ -36,6 +36,7 @@ from transformers import (
     DistilBertConfig,
     DistilBertForSequenceClassification,
     LlamaConfig,
+    LlamaForCausalLM,
     LlamaForSequenceClassification,
 )
 from transformers.pytorch_utils import Conv1D
@@ -59,7 +60,6 @@ from peft import (
     LoKrConfig,
     LoraConfig,
     MissConfig,
-    MultitaskPromptTuningConfig,
     OFTConfig,
     PacaConfig,
     PeanutConfig,
@@ -89,8 +89,9 @@ from peft import (
     inject_adapter_in_model,
     set_peft_model_state_dict,
 )
+from peft.config import PromptLearningConfig
 from peft.import_utils import is_torchao_available
-from peft.mapping import PEFT_TYPE_TO_PREFIX_MAPPING
+from peft.mapping import PEFT_TYPE_TO_CONFIG_MAPPING, PEFT_TYPE_TO_PREFIX_MAPPING
 from peft.tuners.lokr.layer import LoKrLayer
 from peft.tuners.lora.astra import preprocess_astra
 from peft.tuners.lora.config import AstraConfig, CordaConfig, LoraGAConfig
@@ -4385,31 +4386,60 @@ class TestStrictAdapterCheck:
         # should not raise: vblora_vector_bank round-trips correctly, nothing structurally missing/unexpected
         PeftModel.from_pretrained(self._load_base_model(), tmp_path, strict_adapter_check="error")
 
-    def test_strict_adapter_check_ignores_prompt_tuning_keys(self, tmp_path):
-        # Plain prompt tuning: the prompt encoder's state (prompt_embeddings) is loaded through
-        # BasePromptEncoder._load_adapter_state_dict, not model.load_state_dict, and must not trip
-        # strict_adapter_check.
-        config = PromptTuningConfig(task_type="CAUSAL_LM", num_virtual_tokens=4)
-        model = get_peft_model(self._load_base_model(), config)
+    @pytest.mark.parametrize(
+        "config_cls",
+        [
+            config_cls
+            for config_cls in PEFT_TYPE_TO_CONFIG_MAPPING.values()
+            if issubclass(config_cls, PromptLearningConfig)
+        ],
+    )
+    @pytest.mark.parametrize("api", ["from_pretrained", "load_adapter"])
+    @pytest.mark.parametrize("strict_adapter_check", ["warn", "error"])
+    def test_strict_adapter_check_reports_unexpected_prompt_learning_keys(
+        self, tmp_path, config_cls, api, strict_adapter_check
+    ):
+        base_config = LlamaConfig(
+            vocab_size=8,
+            hidden_size=4,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+        )
+        config = config_cls(task_type="CAUSAL_LM", num_virtual_tokens=2, inference_mode=True)
+        model = get_peft_model(LlamaForCausalLM(base_config), config)
         model.save_pretrained(tmp_path)
-        del model
 
-        # should not raise
-        PeftModel.from_pretrained(self._load_base_model(), tmp_path, strict_adapter_check="error")
+        def load(check):
+            if api == "from_pretrained":
+                return PeftModel.from_pretrained(LlamaForCausalLM(base_config), tmp_path, strict_adapter_check=check)
+            return model.load_adapter(tmp_path, adapter_name="other", strict_adapter_check=check)
 
-    def test_strict_adapter_check_ignores_multitask_prompt_tuning_keys(self, tmp_path):
-        # MultitaskPromptTuning loads prefix_task_cols and prefix_task_rows through the prompt encoder in addition to
-        # prompt_embeddings, none of them backed by a real model.load_state_dict path. Checking only for the literal
-        # key "prompt_embeddings" would wrongly flag them, the general rule is that every prompt learning key loaded
-        # this way is a flat, top-level key with no "." in it.
-        model_id = "peft-internal-testing/tiny-random-LlamaForCausalLM"
-        config = MultitaskPromptTuningConfig(task_type="CAUSAL_LM", num_virtual_tokens=4, num_tasks=1)
-        model = get_peft_model(self._load_base_model(model_id), config)
-        model.save_pretrained(tmp_path)
-        del model
+        load("error")
 
-        # should not raise
-        PeftModel.from_pretrained(self._load_base_model(model_id), tmp_path, strict_adapter_check="error")
+        weights_path = tmp_path / "adapter_model.safetensors"
+        weights = load_file(weights_path)
+        # https://github.com/huggingface/peft/pull/3832 exempted every flat key in prompt-learning checkpoints.
+        unexpected_keys = {"completely_unexpected", "extra.prompt_encoder.weight"}
+        if "prefix_task_cols" not in weights:
+            unexpected_keys.add("prefix_task_cols")
+        weights.update({key: torch.ones(1) for key in unexpected_keys})
+        save_file(weights, weights_path, metadata={"format": "pt"})
+
+        match = "unexpected adapter keys"
+        if strict_adapter_check == "error":
+            with pytest.raises(RuntimeError, match=match) as exc_info:
+                load("error")
+            message = str(exc_info.value)
+        else:
+            with pytest.warns(UserWarning, match=match) as record:
+                result = load("warn")
+            message = str(record[0].message)
+            if api == "load_adapter":
+                assert set(result.unexpected_keys) == unexpected_keys
+        for key in unexpected_keys:
+            assert key in message
 
 
 class TestNamingConflictWarning:

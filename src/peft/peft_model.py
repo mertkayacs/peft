@@ -129,7 +129,7 @@ def _add_modules_to_save(peft_config: PeftConfig, module_names: Sequence[str]) -
         peft_config.modules_to_save = existing + [name for name in module_names if name not in existing]
 
 
-def _filter_expected_adapter_keys(keys: list[str], config: PeftConfig) -> list[str]:
+def _filter_expected_adapter_keys(keys: list[str], config: PeftConfig, *, unexpected: bool = False) -> list[str]:
     """Remove keys from a missing/unexpected adapter key list that are expected for structural reasons.
 
     A key can legitimately be absent from, or extra in, a params-only comparison without indicating a real load
@@ -140,14 +140,14 @@ def _filter_expected_adapter_keys(keys: list[str], config: PeftConfig) -> list[s
     - `prompt_encoder` itself is not part of the checkpoint.
     - UniLoRA's `unilora_theta_d` outside its canonical `base_model.unilora_theta_d.` location is a reference, not the
       owning parameter.
-    - Prompt learning's state is loaded through the prompt encoder ([`~BasePromptEncoder._load_adapter_state_dict`]),
-      not through `model.load_state_dict`, so its keys never resolve through the normal path and would otherwise always
-      show up as unexpected. Every prompt learning variant (plain prompt/prefix tuning, Cartridge,
-      MultitaskPromptTuning's extra `prefix_task_cols`/`prefix_task_rows`) reports this state as flat, top-level keys
-      with no `.` in them, see every `_get_adapter_state_dict` override under `src/peft/tuners/*/model.py` for prompt
-      learning tuners: none of them ever nest a key under a submodule path. That is the general signal used here,
-      rather than hardcoding each variant's key names one by one.
+    - Prompt learning's saved keys are loaded through the prompt encoder
+      ([`~BasePromptEncoder._load_adapter_state_dict`]) and therefore appear unexpected to `model.load_state_dict`.
     """
+    if unexpected and config.is_prompt_learning:
+        prompt_keys = {"prompt_embeddings"}
+        if config.peft_type == PeftType.MULTITASK_PROMPT_TUNING:
+            prompt_keys.update({"prefix_task_cols", "prefix_task_rows"})
+        return [k for k in keys if k not in prompt_keys]
 
     def is_expected(k: str) -> bool:
         if "vblora_vector_bank" in k or "prompt_encoder" in k or ".tinylora_v." in k:
@@ -158,6 +158,7 @@ def _filter_expected_adapter_keys(keys: list[str], config: PeftConfig) -> list[s
             and not k.startswith("base_model.unilora_theta_d.")
         ):
             return True
+        # A missing top-level parameter belongs to the base model for prompt learning.
         return config.is_prompt_learning and "." not in k
 
     return [k for k in keys if not is_expected(k)]
@@ -1622,7 +1623,9 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         load_result.missing_keys.clear()
         load_result.missing_keys.extend(adapter_missing_keys)
 
-        adapter_unexpected_keys = _filter_expected_adapter_keys(load_result.unexpected_keys, adapter_config)
+        adapter_unexpected_keys = _filter_expected_adapter_keys(
+            load_result.unexpected_keys, adapter_config, unexpected=True
+        )
         load_result.unexpected_keys.clear()
         load_result.unexpected_keys.extend(adapter_unexpected_keys)
 
